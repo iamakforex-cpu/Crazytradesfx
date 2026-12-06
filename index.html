@@ -1,0 +1,551 @@
+<!-- ... existing code ... -->
+    .bg-obsidian-grid {
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 44px 44px;
+    }
+  </style>
+
+  <!-- REAL-TIME CLOUD DATABASE & AUTH ENGINE (FIREBASE MODULE) -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    window.cloudEngine = {
+      enabled: false,
+      db: null,
+      auth: null,
+      user: null,
+      appId: typeof __app_id !== 'undefined' ? __app_id : 'ctfx-live-terminal',
+      initialSignalsLoaded: false
+    };
+
+    async function initCloudEngine() {
+      if (typeof __firebase_config === 'undefined' || !__firebase_config) {
+        updateCloudStatusBadge('LOCAL + LIVE API');
+        return;
+      }
+
+      try {
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+
+        window.cloudEngine.db = db;
+        window.cloudEngine.auth = auth;
+        window.cloudEngine.user = auth.currentUser;
+        window.cloudEngine.enabled = true;
+
+        updateCloudStatusBadge('CLOUD REAL-TIME');
+        attachRealtimeCloudListeners();
+      } catch (err) {
+        updateCloudStatusBadge('LIVE SYNC READY');
+      }
+    }
+
+    function updateCloudStatusBadge(label) {
+      const el = document.getElementById('cloud-sync-pill');
+      if (el) {
+        el.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping"></span> ${label}`;
+      }
+    }
+
+    function attachRealtimeCloudListeners() {
+      const { db, user, appId } = window.cloudEngine;
+      if (!db || !user) return;
+
+      // 1. Real-Time Signals Stream
+      const sigCol = collection(db, 'artifacts', appId, 'public', 'data', 'ctfx_signals');
+      onSnapshot(sigCol, (snap) => {
+        if (!snap.empty) {
+          const items = snap.docs.map(d => d.data()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          const prevTopId = window.signalsDB && window.signalsDB[0] ? window.signalsDB[0].id : null;
+          window.signalsDB = items;
+          localStorage.setItem('ctfx_signals_db', JSON.stringify(items));
+
+          if (window.currentUser) {
+            window.updateRoleUI();
+            window.renderOverview();
+            window.renderSignals();
+            window.renderAdminPanel();
+            if (window.cloudEngine.initialSignalsLoaded && items[0] && items[0].id !== prevTopId) {
+              window.triggerSignalNotificationUI(items[0]);
+            }
+          }
+          window.cloudEngine.initialSignalsLoaded = true;
+        } else if (!window.cloudEngine.initialSignalsLoaded) {
+          window.cloudEngine.initialSignalsLoaded = true;
+          (window.signalsDB || []).forEach(s => window.cloudSaveDoc('ctfx_signals', s.id, s));
+        }
+      }, () => {});
+
+      // 2. Real-Time Announcements Stream
+      const annCol = collection(db, 'artifacts', appId, 'public', 'data', 'ctfx_announcements');
+      onSnapshot(annCol, (snap) => {
+        if (!snap.empty) {
+          const items = snap.docs.map(d => d.data()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          window.announcementsDB = items;
+          localStorage.setItem('ctfx_announcements_db', JSON.stringify(items));
+          if (window.currentUser) window.renderAnnouncements();
+        } else {
+          (window.announcementsDB || []).forEach(a => window.cloudSaveDoc('ctfx_announcements', a.id, a));
+        }
+      }, () => {});
+
+      // 3. Real-Time Community Chat Stream
+      const chatCol = collection(db, 'artifacts', appId, 'public', 'data', 'ctfx_chat');
+      onSnapshot(chatCol, (snap) => {
+        if (!snap.empty) {
+          const items = snap.docs.map(d => d.data()).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+          window.chatMessagesDB = items;
+          localStorage.setItem('ctfx_chat_db', JSON.stringify(items));
+          if (window.currentUser) window.renderCommunityChat();
+        } else {
+          (window.chatMessagesDB || []).forEach((m, idx) => {
+            m.createdAt = Date.now() - (10 - idx) * 1000;
+            window.cloudSaveDoc('ctfx_chat', m.id, m);
+          });
+        }
+      }, () => {});
+
+      // 4. Real-Time VIP Payment & Support Chat Stream
+      const supCol = collection(db, 'artifacts', appId, 'public', 'data', 'ctfx_support');
+      onSnapshot(supCol, (snap) => {
+        if (!snap.empty) {
+          const items = snap.docs.map(d => d.data()).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+          window.supportMessagesDB = items;
+          localStorage.setItem('ctfx_support_db', JSON.stringify(items));
+          if (window.currentUser) {
+            window.renderSupportChat();
+            window.renderVipModalChat();
+          }
+        }
+      }, () => {});
+
+      // 5. Real-Time Members & VIP Tier Sync
+      const usersCol = collection(db, 'artifacts', appId, 'public', 'data', 'ctfx_users');
+      onSnapshot(usersCol, (snap) => {
+        if (!snap.empty) {
+          const items = snap.docs.map(d => d.data());
+          window.usersDB = items;
+          localStorage.setItem('ctfx_users_db', JSON.stringify(items));
+          if (window.currentUser && window.currentUser.email !== 'iamakforex@gmail.com') {
+            const me = items.find(u => u.email.toLowerCase() === window.currentUser.email.toLowerCase());
+            if (me) {
+              const newRole = me.role || me.tier || 'FREE';
+              const changed = window.currentUser.tier !== newRole;
+              window.currentUser.tier = newRole;
+              window.currentUser.role = newRole;
+              window.currentUser.isVIP = newRole === 'VIP' || newRole === 'ADMIN';
+              localStorage.setItem('ctfx_current_user', JSON.stringify(window.currentUser));
+              window.updateRoleUI();
+              window.renderOverview();
+              window.renderSignals();
+              if (changed && newRole === 'VIP') {
+                window.showToast('🎉 Your account has been upgraded to VIP!');
+              }
+            }
+          }
+          if (window.currentUser) window.renderAdminPanel();
+        } else {
+          (window.usersDB || []).forEach(u => {
+            const safeId = u.email.replace(/[^a-zA-Z0-9]/g, '_');
+            window.cloudSaveDoc('ctfx_users', safeId, u);
+          });
+        }
+      }, () => {});
+    }
+
+    window.cloudSaveDoc = async function(colName, docId, data) {
+      const { enabled, db, user, appId } = window.cloudEngine;
+      if (!enabled || !db || !user) return;
+      try {
+        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', colName, docId), data);
+      } catch (e) {}
+    };
+
+    window.cloudDeleteDoc = async function(colName, docId) {
+      const { enabled, db, user, appId } = window.cloudEngine;
+      if (!enabled || !db || !user) return;
+      try {
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', colName, docId));
+      } catch (e) {}
+    };
+
+    initCloudEngine();
+  </script>
+</head>
+<!-- ... existing code ... -->
+      <!-- Center: Active Killzone Session Pill & UTC Clock -->
+      <div class="hidden xl:flex items-center gap-3 glass-elevated border px-3.5 py-1.5 rounded-xl text-xs font-mono">
+        <span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-bold flex items-center gap-1.5">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          LONDON / NY OVERLAP
+        </span>
+        <span id="cloud-sync-pill" class="px-2 py-0.5 rounded bg-blue-600/20 text-sky-400 font-bold flex items-center gap-1.5">
+          <span class="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping"></span>
+          CLOUD REAL-TIME
+        </span>
+        <span id="live-clock" class="pl-2.5 border-l border-slate-700/40 font-bold">00:00:00 UTC</span>
+      </div>
+<!-- ... existing code ... -->
+    // -----------------------------------------------------------------------
+    // 2. PERSISTENT STATE, THEME ENGINE, PAIR HELPERS & IMAGE HANDLERS
+    // -----------------------------------------------------------------------
+    window.usersDB = JSON.parse(localStorage.getItem('ctfx_users_db')) || [
+      { name: 'Vikram_FX', email: 'vikram@ctfx.com', password: 'password123', tier: 'VIP', role: 'VIP', isVIP: true },
+      { name: 'Rohan_SMC', email: 'rohan@ctfx.com', password: 'password123', tier: 'FREE', role: 'FREE', isVIP: false }
+    ];
+    window.signalsDB = JSON.parse(localStorage.getItem('ctfx_signals_db')) || [...DEFAULT_SIGNALS];
+    window.announcementsDB = JSON.parse(localStorage.getItem('ctfx_announcements_db')) || [...DEFAULT_ANNOUNCEMENTS];
+    window.chatMessagesDB = JSON.parse(localStorage.getItem('ctfx_chat_db')) || [...DEFAULT_CHAT_MESSAGES];
+    window.supportMessagesDB = JSON.parse(localStorage.getItem('ctfx_support_db')) || [
+      { id: 'sup-init', sender: 'Admin (CTFX)', role: 'ADMIN', text: 'Welcome to CTFX VIP Activation & Payment Desk! Share your XM Account ID ($200+ deposit) or payment reference for instant activation.', time: '09:00', createdAt: 1 }
+    ];
+    window.currentUser = JSON.parse(localStorage.getItem('ctfx_current_user')) || null;
+
+    let activeSignalCategory = 'ALL';
+    let activeNewsFilter = 'ALL';
+    let cooldownInterval = null;
+    let pendingChatImage = null;
+    const pendingFormImages = { 'adm-sig': null, 'q-sig': null, 'adm-ann': null };
+
+    function saveAllData() {
+      try {
+        localStorage.setItem('ctfx_users_db', JSON.stringify(window.usersDB));
+        localStorage.setItem('ctfx_signals_db', JSON.stringify(window.signalsDB));
+        localStorage.setItem('ctfx_announcements_db', JSON.stringify(window.announcementsDB));
+        localStorage.setItem('ctfx_chat_db', JSON.stringify(window.chatMessagesDB));
+        localStorage.setItem('ctfx_support_db', JSON.stringify(window.supportMessagesDB));
+        if (window.currentUser) {
+          localStorage.setItem('ctfx_current_user', JSON.stringify(window.currentUser));
+        } else {
+          localStorage.removeItem('ctfx_current_user');
+        }
+      } catch (err) {
+        showToast('Storage limit reached. Try smaller chart images.');
+      }
+    }
+<!-- ... existing code ... -->
+      } else {
+        const derivedName = email.split('@')[0].replace(/[^a-zA-Z0-9]/g, ' ').toUpperCase();
+        const newUser = { name: derivedName || 'CTFX Trader', email, password, tier: 'FREE', role: 'FREE', isVIP: false };
+        usersDB.push(newUser);
+        currentUser = { name: newUser.name, email: newUser.email, tier: 'FREE', role: 'FREE', isVIP: false };
+        saveAllData();
+        if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_users', email.replace(/[^a-zA-Z0-9]/g, '_'), newUser);
+        openDashboard();
+        showToast('Account created & logged in as Free Member!');
+      }
+    }
+<!-- ... existing code ... -->
+      const newUser = { name, email, password, tier: 'FREE', role: 'FREE', isVIP: false };
+      usersDB.push(newUser);
+      currentUser = { name, email, tier: 'FREE', role: 'FREE', isVIP: false };
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_users', email.replace(/[^a-zA-Z0-9]/g, '_'), newUser);
+      openDashboard();
+      showToast(`Welcome ${name}! Your Free Member account is active.`);
+    }
+<!-- ... existing code ... -->
+    function adminDeleteChatMessage(id) {
+      if (!currentUser || (currentUser.role !== 'ADMIN' && currentUser.tier !== 'ADMIN')) return;
+      chatMessagesDB = chatMessagesDB.filter(m => m.id !== id);
+      saveAllData();
+      if (window.cloudDeleteDoc) window.cloudDeleteDoc('ctfx_chat', id);
+      renderCommunityChat();
+      showToast('Chat message removed.');
+    }
+
+    function sendCommunityMessage(e) {
+      e.preventDefault();
+      if (currentUser.tier === 'FREE') {
+        showToast('Upgrade to VIP to unlock Community Live Chat.');
+        return;
+      }
+
+      const input = document.getElementById('community-chat-input');
+      const text = input.value.trim();
+      if (!text && !pendingChatImage) return;
+
+      if (currentUser.tier !== 'ADMIN') {
+        const lastSent = parseInt(localStorage.getItem(`ctfx_last_chat_${currentUser.email}`) || '0', 10);
+        const now = Math.floor(Date.now() / 1000);
+        const remaining = CHAT_COOLDOWN_SECONDS - (now - lastSent);
+        if (remaining > 0) {
+          showToast(`Please wait ${remaining}s before sending another message.`);
+          return;
+        }
+        localStorage.setItem(`ctfx_last_chat_${currentUser.email}`, now.toString());
+      }
+
+      const nowTime = new Date().toTimeString().slice(0, 5);
+      const msgObj = {
+        id: 'm-' + Date.now(),
+        sender: currentUser.name,
+        role: currentUser.tier,
+        text,
+        image: pendingChatImage || null,
+        time: nowTime,
+        createdAt: Date.now()
+      };
+      chatMessagesDB.push(msgObj);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_chat', msgObj.id, msgObj);
+      input.value = '';
+      clearChatImage();
+      renderCommunityChat();
+      checkChatCooldown();
+    }
+<!-- ... existing code ... -->
+      const nowTime = new Date().toTimeString().slice(0, 5);
+      const supObj = {
+        id: 'sup-' + Date.now(),
+        sender: currentUser.name,
+        role: currentUser.tier,
+        text: `Hi Admin! I selected: "${planTitle}". Please verify & guide me for VIP activation.`,
+        time: nowTime,
+        createdAt: Date.now()
+      };
+      supportMessagesDB.push(supObj);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_support', supObj.id, supObj);
+      renderVipModalChat();
+      renderSupportChat();
+
+      modal.classList.remove('hidden');
+    }
+<!-- ... existing code ... -->
+    function sendVipModalMessage(e) {
+      e.preventDefault();
+      const input = document.getElementById('vip-modal-input');
+      const text = input.value.trim();
+      if (!text) return;
+
+      const nowTime = new Date().toTimeString().slice(0, 5);
+      const supObj = {
+        id: 'sup-' + Date.now(),
+        sender: currentUser.name,
+        role: currentUser.tier,
+        text,
+        time: nowTime,
+        createdAt: Date.now()
+      };
+      supportMessagesDB.push(supObj);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_support', supObj.id, supObj);
+      input.value = '';
+      renderVipModalChat();
+      renderSupportChat();
+    }
+<!-- ... existing code ... -->
+    function sendSupportMessage(e) {
+      e.preventDefault();
+      const input = document.getElementById('support-input');
+      const text = input.value.trim();
+      if (!text) return;
+
+      const nowTime = new Date().toTimeString().slice(0, 5);
+      const supObj = {
+        id: 'sup-' + Date.now(),
+        sender: currentUser.name,
+        role: currentUser.tier,
+        text,
+        time: nowTime,
+        createdAt: Date.now()
+      };
+      supportMessagesDB.push(supObj);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_support', supObj.id, supObj);
+      input.value = '';
+      renderSupportChat();
+      renderVipModalChat();
+    }
+
+    // -----------------------------------------------------------------------
+    // 12. ADMIN PANEL ACTIONS (REAL-TIME CLOUD BROADCAST)
+    // -----------------------------------------------------------------------
+    function adminPostSignal(e) {
+      e.preventDefault();
+      if (currentUser.role !== 'ADMIN' && currentUser.tier !== 'ADMIN') return;
+
+      const dir = document.getElementById('adm-sig-dir').value;
+      const ord = document.getElementById('adm-sig-order').value;
+      const fullType = ord === 'LIMIT' ? `${dir} LIMIT` : dir;
+
+      const newSig = {
+        id: 'sig-' + Date.now(),
+        pair: document.getElementById('adm-sig-pair').value.trim().toUpperCase(),
+        type: fullType,
+        entry: document.getElementById('adm-sig-entry').value.trim(),
+        sl: document.getElementById('adm-sig-sl').value.trim(),
+        tp1: document.getElementById('adm-sig-tp1').value.trim(),
+        tp2: document.getElementById('adm-sig-tp2').value.trim(),
+        tp3: document.getElementById('adm-sig-tp3').value.trim(),
+        rr: '1 : 3.8',
+        status: 'ACTIVE',
+        note: document.getElementById('adm-sig-note').value.trim(),
+        chartImage: pendingFormImages['adm-sig'] || null,
+        time: 'Just now',
+        createdAt: Date.now()
+      };
+
+      signalsDB.unshift(newSig);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_signals', newSig.id, newSig);
+      clearFormImage('adm-sig');
+      updateRoleUI();
+      renderOverview();
+      renderSignals();
+      renderAdminPanel();
+      broadcastNewSignalAlert(newSig);
+      e.target.reset();
+      populatePairDropdown('adm-sig-pair', '');
+      showToast(`Signal ${newSig.pair} ${newSig.type} published & synced live!`);
+    }
+
+    function adminPostQuickSignal(e) {
+      e.preventDefault();
+      if (currentUser.role !== 'ADMIN' && currentUser.tier !== 'ADMIN') return;
+
+      const dir = document.getElementById('q-sig-dir').value;
+      const ord = document.getElementById('q-sig-order').value;
+      const fullType = ord === 'LIMIT' ? `${dir} LIMIT` : dir;
+
+      const newSig = {
+        id: 'sig-' + Date.now(),
+        pair: document.getElementById('q-sig-pair').value.trim().toUpperCase(),
+        type: fullType,
+        entry: document.getElementById('q-sig-entry').value.trim(),
+        sl: document.getElementById('q-sig-sl').value.trim(),
+        tp1: document.getElementById('q-sig-tp1').value.trim(),
+        tp2: document.getElementById('q-sig-tp2').value.trim(),
+        tp3: document.getElementById('q-sig-tp3').value.trim(),
+        rr: '1 : 3.8',
+        status: 'ACTIVE',
+        note: document.getElementById('q-sig-note').value.trim(),
+        chartImage: pendingFormImages['q-sig'] || null,
+        time: 'Just now',
+        createdAt: Date.now()
+      };
+
+      signalsDB.unshift(newSig);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_signals', newSig.id, newSig);
+      clearFormImage('q-sig');
+      closeQuickSignalModal();
+      updateRoleUI();
+      renderOverview();
+      renderSignals();
+      renderAdminPanel();
+      broadcastNewSignalAlert(newSig);
+      e.target.reset();
+      showToast(`Signal ${newSig.pair} ${newSig.type} published & synced live!`);
+    }
+
+    function adminPostAnnouncement(e) {
+      e.preventDefault();
+      if (currentUser.role !== 'ADMIN' && currentUser.tier !== 'ADMIN') return;
+
+      const newAnn = {
+        id: 'ann-' + Date.now(),
+        title: document.getElementById('adm-ann-title').value.trim(),
+        tag: document.getElementById('adm-ann-tag').value,
+        body: document.getElementById('adm-ann-body').value.trim(),
+        image: pendingFormImages['adm-ann'] || null,
+        time: 'Just now',
+        createdAt: Date.now()
+      };
+
+      announcementsDB.unshift(newAnn);
+      saveAllData();
+      if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_announcements', newAnn.id, newAnn);
+      clearFormImage('adm-ann');
+      renderAnnouncements();
+      e.target.reset();
+      showToast('Announcement published live to all members!');
+    }
+
+    function adminDeleteAnnouncement(id) {
+      if (currentUser.role !== 'ADMIN' && currentUser.tier !== 'ADMIN') return;
+      announcementsDB = announcementsDB.filter(a => a.id !== id);
+      saveAllData();
+      if (window.cloudDeleteDoc) window.cloudDeleteDoc('ctfx_announcements', id);
+      renderAnnouncements();
+      showToast('Announcement deleted.');
+    }
+<!-- ... existing code ... -->
+    function adminToggleUserTier(email) {
+      const user = usersDB.find(u => u.email === email);
+      if (user) {
+        const currentRole = user.role || user.tier || 'FREE';
+        const nextRole = currentRole === 'VIP' ? 'FREE' : 'VIP';
+        user.tier = nextRole;
+        user.role = nextRole;
+        user.isVIP = nextRole === 'VIP';
+        saveAllData();
+        if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_users', email.replace(/[^a-zA-Z0-9]/g, '_'), user);
+        renderAdminPanel();
+        showToast(`${user.name} is now ${nextRole} (Live Synced)!`);
+      }
+    }
+
+    function adminUpdateSignalStatus(id, status) {
+      const sig = signalsDB.find(s => s.id === id);
+      if (sig) {
+        sig.status = status;
+        saveAllData();
+        if (window.cloudSaveDoc) window.cloudSaveDoc('ctfx_signals', sig.id, sig);
+        renderOverview();
+        renderSignals();
+        renderAdminPanel();
+        showToast(`Signal marked as ${status}`);
+      }
+    }
+
+    function adminDeleteSignal(id) {
+      signalsDB = signalsDB.filter(s => s.id !== id);
+      saveAllData();
+      if (window.cloudDeleteDoc) window.cloudDeleteDoc('ctfx_signals', id);
+      updateRoleUI();
+      renderOverview();
+      renderSignals();
+      renderAdminPanel();
+      showToast('Signal removed.');
+    }
+<!-- ... existing code ... -->
+    window.updateRoleUI = updateRoleUI;
+    window.renderOverview = renderOverview;
+    window.renderSignals = renderSignals;
+    window.renderAnnouncements = renderAnnouncements;
+    window.renderCommunityChat = renderCommunityChat;
+    window.renderSupportChat = renderSupportChat;
+    window.renderVipModalChat = renderVipModalChat;
+    window.renderAdminPanel = renderAdminPanel;
+    window.triggerSignalNotificationUI = triggerSignalNotificationUI;
+    window.showToast = showToast;
+
+    window.addEventListener('DOMContentLoaded', () => {
+      initTheme();
+      populatePairDropdown('calc-pair', '');
+      populatePairDropdown('adm-sig-pair', '');
+      populatePairDropdown('q-sig-pair', '');
+      renderMarketTicker();
+      fetchRealMarketPrices();
+      setInterval(fetchRealMarketPrices, 12000);
+      runIntroSequence();
+      setInterval(updateLiveClock, 1000);
+      updateLiveClock();
+    });
+  </script>
+</body>
+</html>
